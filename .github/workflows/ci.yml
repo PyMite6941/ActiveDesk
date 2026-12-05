@@ -21,7 +21,7 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
         java: ['17', '21']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: actions/setup-java@v4
@@ -36,6 +36,7 @@ jobs:
         shell: cmd
         run: build.cmd
       - name: End-to-end self-test
+        shell: bash   # pwsh splits -Djava.awt.headless=true at the dot
         run: java -Djava.awt.headless=true -jar dist/activedesk.jar selftest
       - uses: actions/upload-artifact@v7
         if: matrix.os == 'ubuntu-latest' && matrix.java == '17'
@@ -43,3 +44,114 @@ jobs:
           name: activedesk-jar
           path: dist/activedesk.jar
           retention-days: 14
+
+  # Pages serves docs/ straight from main, so docs/install.* must match the root installers.
+  installer-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          for f in install.sh install.ps1 uninstall.sh uninstall.ps1; do cmp "$f" "docs/$f"; done
+
+  # The download installers + setup wizard, run the way a user would (minus the network download).
+  installer:
+    name: installer ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    env:
+      ACTIVEDESK_YES: '1'
+      ACTIVEDESK_HOME: ${{ github.workspace }}/adhome
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build
+        shell: bash
+        run: sh build.sh
+      - name: install.sh (Linux / macOS)
+        if: runner.os != 'Windows'
+        run: |
+          # stand-in so the runner doesn't actually install Tailscale
+          mkdir -p "$RUNNER_TEMP/fake" && printf '#!/bin/sh\nexit 1\n' > "$RUNNER_TEMP/fake/tailscale" && chmod +x "$RUNNER_TEMP/fake/tailscale"
+          PATH="$RUNNER_TEMP/fake:$PATH" ACTIVEDESK_JAR="$PWD/dist/activedesk.jar" sh install.sh
+          "$HOME/.local/bin/activedesk" version
+          grep -q 'web.pinHash=' "$ACTIVEDESK_HOME/config.properties"
+      - name: update + uninstall (Linux / macOS)
+        if: runner.os != 'Windows'
+        run: |
+          "$HOME/.local/bin/activedesk" update --jar "$PWD/dist/activedesk.jar" --force
+          "$HOME/.local/bin/activedesk" version
+          "$HOME/.local/bin/activedesk" install-service
+          "$HOME/.local/bin/activedesk" uninstall --yes --purge
+          for f in "$HOME/.local/bin/activedesk" "$HOME/.local/share/activedesk" "$ACTIVEDESK_HOME" \
+                   "$HOME/.config/systemd/user/activedesk.service" "$HOME/Library/LaunchAgents/dev.activedesk.plist"; do
+            if [ -e "$f" ]; then echo "left behind: $f"; exit 1; fi
+          done
+      - name: install.ps1 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:ACTIVEDESK_JAR = (Resolve-Path dist/activedesk.jar).Path
+          ./install.ps1
+          Get-CimInstance Win32_Process -Filter "Name='javaw.exe'" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+          & "$env:LOCALAPPDATA\ActiveDesk\activedesk.cmd" version
+          if (-not (Select-String -Quiet 'web.pinHash=' "$env:ACTIVEDESK_HOME\config.properties")) { exit 1 }
+      - name: update + uninstall (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "$env:LOCALAPPDATA\ActiveDesk\activedesk.cmd" update --jar (Resolve-Path dist/activedesk.jar).Path --force
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Start-Sleep -Seconds 10   # the jar is swapped right after the update command exits
+          if (-not (Select-String -Quiet 'updated to' "$env:ACTIVEDESK_HOME\update.log")) { 'update did not finish'; exit 1 }
+          if (Test-Path "$env:LOCALAPPDATA\ActiveDesk\activedesk.jar.new") { 'new jar left behind'; exit 1 }
+          & "$env:LOCALAPPDATA\ActiveDesk\activedesk.cmd" install-service
+          & "$env:LOCALAPPDATA\ActiveDesk\activedesk.cmd" uninstall --yes --purge
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Start-Sleep -Seconds 10   # the program folder is deleted right after the uninstaller exits
+          $startup = Join-Path ([Environment]::GetFolderPath('Startup')) 'ActiveDesk.vbs'
+          foreach ($f in "$env:LOCALAPPDATA\ActiveDesk", $env:ACTIVEDESK_HOME, $startup) { if (Test-Path -LiteralPath $f) { "left behind: $f"; exit 1 } }
+          if (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -contains "$env:LOCALAPPDATA\ActiveDesk") { 'PATH entry left behind'; exit 1 }
+
+  # install.sh on other Linux distros, each starting WITHOUT Java: the installer must get Java
+  # from that distro's package manager, set up ActiveDesk, and the installed command must pass
+  # the full self-test. Plain `docker run` (not container jobs) so Alpine/musl works too.
+  distros:
+    name: distro ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:13
+          - ubuntu:24.04
+          - fedora:latest
+          - rockylinux:9
+          - amazonlinux:2023
+          - archlinux:latest
+          - opensuse/tumbleweed:latest
+          - alpine:latest
+          - ghcr.io/void-linux/void-glibc-full:latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build
+        run: sh build.sh
+      - name: install.sh + self-test in ${{ matrix.image }}
+        run: docker run --rm -v "$PWD:/w" "${{ matrix.image }}" sh /w/.github/ci/distro-test.sh

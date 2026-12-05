@@ -106,7 +106,6 @@ public final class WebServer {
     public int revokeAll() {
         int n = sessions.size();
         sessions.clear();
-        node.indicator().hideNow();
         node.audit("all web sessions revoked (" + n + ")");
         return n;
     }
@@ -117,7 +116,6 @@ public final class WebServer {
         long now = System.currentTimeMillis();
         sessions.values().removeIf(s -> now - s.lastUsed()[0] > IDLE_MS || now - s.created() > ABSOLUTE_MS);
         policyCache.values().removeIf(c -> now - c.at() > 30_000);
-        node.indicator().tick();
     }
 
     // ------------------------------------------------------------------ request pipeline
@@ -171,6 +169,12 @@ public final class WebServer {
         } catch (HttpError e) {
             try {
                 json(ex, e.code, Json.o("error", e.getMessage()));
+            } catch (IOException ignored) {
+            }
+        } catch (IllegalArgumentException e) {
+            // validation messages we wrote ourselves (bad range, unknown mode ...)
+            try {
+                json(ex, 400, Json.o("error", e.getMessage() == null ? "bad request" : e.getMessage()));
             } catch (IOException ignored) {
             }
         } catch (Exception e) {
@@ -338,8 +342,32 @@ public final class WebServer {
                 int min = (int) Json.num(b, "min", node.battery().min()), max = (int) Json.num(b, "max", node.battery().max());
                 String bad = dev.activedesk.power.BatteryService.invalid(min, max);
                 if (bad != null) throw new HttpError(400, bad);
-                node.setBattery(en, min, max, s.who());
+                powerOp(() -> node.setBattery(en, min, max, s.who()));
                 json(ex, 200, Json.o("ok", true, "battery", node.battery().state()));
+            }
+            case "POST /api/power/profile" -> {
+                viewOnlyGuard();
+                String id = Json.str(readJson(ex), "id", "");
+                powerOp(() -> node.setPowerProfile(id, s.who()));
+                json(ex, 200, Json.o("ok", true, "power", node.power().state()));
+            }
+            case "POST /api/power/brightness" -> {
+                viewOnlyGuard();
+                int v = (int) Json.num(readJson(ex), "value", -1);
+                powerOp(() -> node.setBrightness(v, s.who()));
+                json(ex, 200, Json.o("ok", true, "power", node.power().state()));
+            }
+            case "POST /api/power/saver" -> {
+                viewOnlyGuard();
+                Map<String, Object> b = readJson(ex);
+                powerOp(() -> node.setPowerSaver(Json.bool(b, "enabled", false), (int) Json.num(b, "below", 25),
+                        Json.str(b, "profile", ""), (int) Json.num(b, "brightness", 0), s.who()));
+                json(ex, 200, Json.o("ok", true, "power", node.power().state()));
+            }
+            case "POST /api/power/setup" -> {
+                viewOnlyGuard();
+                if (!node.startPowerSetup(s.who())) throw new HttpError(429, "setup is already running");
+                json(ex, 202, Json.o("ok", true, "status", node.powerSetupStatus()));
             }
             case "POST /api/keepawake" -> {
                 String m = Json.str(readJson(ex), "mode", "");
@@ -349,6 +377,21 @@ public final class WebServer {
             }
             default -> throw new HttpError(404, "not found");
         }
+    }
+
+    private interface PowerOp { void run() throws IOException; }
+
+    /** OS refused the change (needs setup, tool failed): tell the user why instead of "internal error". */
+    private static void powerOp(PowerOp op) {
+        try {
+            op.run();
+        } catch (IOException e) {
+            throw new HttpError(409, e.getMessage());
+        }
+    }
+
+    private void viewOnlyGuard() {
+        if (node.config().getBool("control.viewOnly")) throw new HttpError(403, "this device is view-only");
     }
 
     private static String shortWho(String who) {
@@ -385,14 +428,19 @@ public final class WebServer {
         }
         boolean selfRdp = System.getProperty("os.name", "").toLowerCase().contains("win") && rdpListening();
         return Json.o("device", node.config().deviceName(), "nodeId", node.config().nodeId(), "offline", offline,
-                "rdp", selfRdp, "selfIp", st.self() == null ? "" : String.valueOf(st.self().ipv4()),
+                "rdp", selfRdp, "ssh", sshListening(), "selfIp", st.self() == null ? "" : String.valueOf(st.self().ipv4()),
                 "os", System.getProperty("os.name"), "version", dev.activedesk.net.Hub.VERSION,
                 "tailscale", st.backendState(),
+                "user", System.getProperty("user.name", ""), "selfName", st.self() == null ? "" : st.self().displayName(),
                 "screen", node.screen().available(), "screenReason", node.screen().unavailableReason() == null ? "" : node.screen().unavailableReason(),
                 "viewOnly", node.config().getBool("control.viewOnly"),
                 "keepAwake", node.keepAwake().mode().name().toLowerCase(java.util.Locale.ROOT),
                 "keepAwakeHolding", node.keepAwake().holding(),
+                "keepAwakeMethod", node.keepAwake().method(),
+                "keepAwakeNudgeAgo", node.keepAwake().lastNudge() == 0 ? -1 : (System.currentTimeMillis() - node.keepAwake().lastNudge()) / 1000,
                 "battery", node.battery().state(),
+                "power", node.power().state(),
+                "powerSetup", node.powerSetupStatus(),
                 "peers", peers, "tailnet", tailnet, "rooms", node.chat().rooms());
     }
 
@@ -401,9 +449,8 @@ public final class WebServer {
         int w = (int) Math.max(320, Math.min(2560, parseLong(q.get("w"), 1280)));
         float quality = (float) Math.max(0.1, Math.min(0.95, parseDouble(q.get("q"), 0.6)));
         announceControl(s, false);
-        node.indicator().touch(shortWho(s.who()), false);
         node.keepAwake().activity();
-        byte[] jpg = node.screen().captureJpeg(w, quality);
+        byte[] jpg = node.screen().captureJpeg(w, quality, sameComputer(s.ip()) ? selfWindow(q.get("self")) : null);
         ex.getResponseHeaders().set("Content-Type", "image/jpeg");
         ex.sendResponseHeaders(200, jpg.length);
         try (OutputStream os = ex.getResponseBody()) {
@@ -411,14 +458,36 @@ public final class WebServer {
         }
     }
 
+    /** The viewer's browser runs on this very computer (so its window is part of the capture). */
+    private boolean sameComputer(String ip) {
+        try {
+            if (InetAddress.getByName(ip).isLoopbackAddress()) return true;
+        } catch (IOException e) {
+            return false;
+        }
+        Tailscale.Peer self = node.tailscale().status().self();
+        return self != null && ip.equals(self.ipv4());
+    }
+
+    /** "x,y,w,h" of the viewer's browser window in screen coordinates, or null. */
+    private static java.awt.Rectangle selfWindow(String v) {
+        if (v == null || !v.matches("-?\\d{1,6},-?\\d{1,6},\\d{1,6},\\d{1,6}")) return null;
+        String[] p = v.split(",");
+        java.awt.Rectangle r = new java.awt.Rectangle(Integer.parseInt(p[0]), Integer.parseInt(p[1]), Integer.parseInt(p[2]), Integer.parseInt(p[3]));
+        return r.width >= 50 && r.height >= 50 ? r : null;
+    }
+
     private void input(HttpExchange ex, Session s) throws IOException {
         if (!node.screen().available()) throw new HttpError(503, node.screen().unavailableReason());
         if (node.config().getBool("control.viewOnly")) throw new HttpError(403, "this device is view-only");
         Map<String, Object> b = readJson(ex);
         announceControl(s, true);
-        node.indicator().touch(shortWho(s.who()), true);
         node.keepAwake().activity();
-        node.screen().input(b);
+        try {
+            node.screen().input(b);
+        } catch (IOException e) { // bad event from the client (unknown key, text too long...)
+            throw new HttpError(400, e.getMessage());
+        }
         json(ex, 200, Json.o("ok", true));
     }
 
@@ -428,6 +497,24 @@ public final class WebServer {
             node.audit("REMOTE CONTROL started by " + s.who() + " " + s.ip());
             node.chat().system("general", "Remote control of this device started by " + shortWho(s.who()));
         }
+    }
+
+    private volatile long sshCheckedAt;
+    private volatile boolean sshUp;
+
+    /** An SSH server (OpenSSH, macOS Remote Login) answers on port 22 here. Cached: /api/state is polled. */
+    private boolean sshListening() {
+        long now = System.currentTimeMillis();
+        if (now - sshCheckedAt > 30_000) {
+            sshCheckedAt = now;
+            try (java.net.Socket so = new java.net.Socket()) {
+                so.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), 22), 300);
+                sshUp = true;
+            } catch (IOException e) {
+                sshUp = false;
+            }
+        }
+        return sshUp;
     }
 
     private static boolean rdpListening() {
@@ -475,7 +562,7 @@ public final class WebServer {
             Map<String, Object> m = new LinkedHashMap<>(t.toJson());
             m.remove("params"); // params may contain paths/commands; the file is the place to read them
             ZonedDateTime next = node.scheduler().nextFire(t.id());
-            m.put("next", next == null ? "" : next.toString());
+            m.put("next", next == null ? 0 : next.toInstant().toEpochMilli()); // epoch ms: browsers cannot parse "[Zone/Id]"
             m.put("running", node.scheduler().isRunning(t.id()));
             List<TaskRun> last = node.scheduler().runLog().recentFor(t.id(), 1);
             m.put("last", last.isEmpty() ? null : last.get(0).toJson());

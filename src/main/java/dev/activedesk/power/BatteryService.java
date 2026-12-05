@@ -5,17 +5,13 @@ import dev.activedesk.util.Json;
 import dev.activedesk.util.Log;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Base64;
 import java.util.LinkedHashMap;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Battery charge range ("only charge between 40 % and 80 %"), applied only while ActiveDesk runs.
@@ -27,45 +23,44 @@ import java.util.concurrent.TimeUnit;
  *              charge_control_start_threshold + end_threshold  -> native range, firmware does the hysteresis
  *              only end_threshold                               -> range emulated (end := min while holding)
  *              charge_behaviour with inhibit-charge             -> range emulated (inhibit while holding)
- *            Writing needs root once: `activedesk battery install` (runs sudo) adds a udev rule that lets the user's
+ *            Writing needs root once: the one-time setup (PowerSetup) adds a udev rule that lets the user's
  *            group write just those files. The node itself never runs as root.
  *   Windows  an elevated guard script (resources/power/battery-guard.ps1) started on demand from a scheduled
- *            task that `activedesk battery install` registers with one UAC prompt. Supports ASUS (WMI) and
- *            Dell (Dell Command | Configure); the guard exits and restores normal charging when the node stops.
+ *            task that the one-time setup registers with one UAC prompt. Supports ASUS (WMI) and Dell
+ *            (Dell Command | Configure); the guard exits and restores normal charging when the node stops.
  *   macOS    not supported: needs a root helper writing undocumented SMC keys.
  *
- * The original thresholds are remembered on disk, so even after a crash the next start (or uninstall)
- * restores them.
+ * Battery presence comes from PowerService, so a laptop whose battery has no charge control still shows
+ * up as "has a battery, range not supported". The original thresholds are remembered on disk, so even
+ * after a crash the next start restores them.
  */
 public final class BatteryService {
     public static final String TASK = "\\ActiveDesk\\Battery";
     public static final int FLOOR = 20, GAP = 5;
 
     private final Config config;
-    private final String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+    private final PowerService power;
     private final Path pidFile;
     private final Path originals;
 
     private volatile boolean detected;
-    private volatile boolean hasBattery;
     private volatile String windowsVendor = "";   // "asus" | "dell" | ""
     private volatile boolean taskInstalled;
     private Sysfs sysfs;
 
     private volatile String message = "";
-    private volatile int percent = -1;
     private volatile boolean holding;
     private boolean firstLinuxTick = true;
     private long lastLaunch;
+    /** Windows: run the guard once with the range off, which makes it put the firmware back to normal charging. */
+    private volatile boolean restorePass = true;
 
-    public BatteryService(Config config) {
+    public BatteryService(Config config, PowerService power) {
         this.config = config;
+        this.power = power;
         this.pidFile = config.home().resolve("node.pid");
         this.originals = config.home().resolve("battery-original.properties");
     }
-
-    private boolean windows() { return os.contains("win"); }
-    private boolean mac() { return os.contains("mac"); }
 
     public boolean enabled() { return config.getBool("battery.enabled"); }
     public int min() { return config.getInt("battery.min", 40); }
@@ -91,19 +86,28 @@ public final class BatteryService {
     public synchronized void set(boolean enabled, int min, int max) throws IOException {
         String bad = invalid(min, max);
         if (bad != null) throw new IllegalArgumentException(bad);
+        if (enabled && !supported()) throw new IllegalArgumentException("this device's battery has no charge control ActiveDesk can drive");
         config.update("battery.min", Integer.toString(min));
         config.update("battery.max", Integer.toString(max));
+        boolean wasOn = enabled();
         config.update("battery.enabled", Boolean.toString(enabled));
+        if (wasOn && !enabled) restorePass = true;
         firstLinuxTick = true;
         tick();
     }
 
-    /** Every ~30 s from the node. */
+    /** After the one-time setup ran: look again. */
+    public synchronized void redetect() {
+        detected = false;
+        tick();
+    }
+
+    /** Every ~30 s from the node (after PowerService refreshed the battery status). */
     public synchronized void tick() {
         try {
             if (!detected) detect();
-            if (!hasBattery) return;
-            if (windows()) tickWindows();
+            if (!power.hasBattery()) return;
+            if (Proc.windows()) tickWindows();
             else if (sysfs != null) tickLinux();
         } catch (RuntimeException | IOException e) {
             message = "battery control error: " + e.getMessage();
@@ -118,35 +122,57 @@ public final class BatteryService {
         if (sysfs != null) restoreLinux();
     }
 
+    public boolean supported() {
+        if (Proc.mac()) return false;
+        if (Proc.windows()) return !windowsVendor.isEmpty();
+        return sysfs != null;
+    }
+
+    /** Whether the one-time privileged setup is still missing for the range. */
+    public boolean needsSetup() {
+        if (!supported()) return false;
+        if (Proc.windows()) return !taskInstalled;
+        return !sysfs.writable();
+    }
+
+    public String windowsVendor() { return windowsVendor; }
+
     // ------------------------------------------------------------------ detection
 
     private void detect() {
         detected = true;
-        if (windows()) {
-            String out = powershell("$b=@(Get-CimInstance Win32_Battery).Count;"
-                    + "$a=[bool](Get-CimClass -Namespace root/wmi -ClassName AsusAtkWmi_WMNB -ErrorAction SilentlyContinue);"
-                    + "'battery=' + $b + ' asus=' + $a", 20); // no double quotes: Windows arg quoting mangles them
-            hasBattery = out.matches("(?s).*battery=[1-9].*");
+        if (Proc.windows()) {
+            String out = Proc.powershell(45, "'asus=' + [bool](Get-CimClass -Namespace root/wmi -ClassName AsusAtkWmi_WMNB -ErrorAction SilentlyContinue)").out();
+            if (!out.contains("asus=")) {
+                detected = false; // WMI was slow or PowerShell failed: try again next tick rather than saying "unsupported"
+                Log.debug("battery detection inconclusive: " + out.strip());
+                return;
+            }
             if (out.contains("asus=True")) windowsVendor = "asus";
-            else if (Files.exists(Path.of(env("ProgramFiles"), "Dell", "Command Configure", "X86_64", "cctk.exe"))
-                    || Files.exists(Path.of(env("ProgramFiles(x86)"), "Dell", "Command Configure", "X86_64", "cctk.exe")))
-                windowsVendor = "dell";
-            taskInstalled = run(20, "schtasks", "/query", "/tn", TASK) == 0;
-        } else if (!mac()) {
+            else if (dellCctk() != null) windowsVendor = "dell";
+            else windowsVendor = "";
+            taskInstalled = Proc.run(20, "schtasks", "/query", "/tn", TASK).ok();
+        } else if (Proc.linux()) {
             sysfs = Sysfs.find();
-            hasBattery = sysfs != null;
             if (sysfs != null && Files.exists(originals)) restoreLinux(); // a previous run crashed while holding
         }
     }
 
-    private static String env(String k) {
-        String v = System.getenv(k);
-        return v == null ? "C:\\Program Files" : v;
+    static Path dellCctk() {
+        for (String env : new String[]{"ProgramFiles", "ProgramFiles(x86)"}) {
+            String base = System.getenv(env);
+            if (base == null) continue;
+            Path p = Path.of(base, "Dell", "Command Configure", "X86_64", "cctk.exe");
+            if (Files.exists(p)) return p;
+        }
+        return null;
     }
 
     // ------------------------------------------------------------------ Windows
 
-    private Path statusFile() { return Path.of(System.getenv().getOrDefault("ProgramData", "C:\\ProgramData"), "ActiveDesk", "battery-status.json"); }
+    static Path statusFile() {
+        return Path.of(System.getenv().getOrDefault("ProgramData", "C:\\ProgramData"), "ActiveDesk", "battery-status.json");
+    }
 
     private Map<String, Object> guardStatus() {
         try {
@@ -162,34 +188,153 @@ public final class BatteryService {
             return;
         }
         if (!taskInstalled) {
-            taskInstalled = run(20, "schtasks", "/query", "/tn", TASK) == 0;
-            if (!taskInstalled) { message = "needs one-time setup: run 'activedesk battery install' on this computer (asks for admin once)"; return; }
+            taskInstalled = Proc.run(20, "schtasks", "/query", "/tn", TASK).ok();
+            if (!taskInstalled) { message = "needs the one-time setup (Set up button, or 'activedesk power install'); asks for admin once"; return; }
         }
-        if (!enabled()) { message = "off - normal charging"; return; }
         Map<String, Object> st = guardStatus();
+        if (!enabled()) {
+            // Repair pass at every start and every switch-off: a limit left behind by a crash, a killed
+            // guard or a failed restore would otherwise keep the laptop from charging until a reboot.
+            boolean guardUp = Json.bool(st, "running", false) && System.currentTimeMillis() - Json.num(st, "updated", 0) < 75_000;
+            if (restorePass && !guardUp) {
+                restorePass = false;
+                Proc.Result r = Proc.run(20, "schtasks", "/run", "/tn", TASK);
+                if (!r.ok()) Log.info("battery: could not run the restore pass: " + r.out().trim());
+            }
+            if (guardUp) message = "switching off - restoring normal charging...";
+            else if (st.containsKey("restored") && !Json.bool(st, "restored", true)) message = Json.str(st, "message", "could not restore normal charging");
+            else if (System.currentTimeMillis() - Json.num(st, "restoredAt", 0) < 600_000)
+                message = "off - normal charging restored (if it still doesn't charge, unplug the charger and plug it back in: some laptops only apply the change then)";
+            else message = "off - normal charging";
+            return;
+        }
         boolean fresh = System.currentTimeMillis() - Json.num(st, "updated", 0) < 75_000;
         if (Json.bool(st, "running", false) && fresh) {
             message = Json.str(st, "message", "");
-            percent = (int) Json.num(st, "percent", -1);
             holding = Json.bool(st, "holding", false);
             return;
         }
         if (System.currentTimeMillis() - lastLaunch > 60_000) {
             lastLaunch = System.currentTimeMillis();
             Files.writeString(pidFile, Long.toString(ProcessHandle.current().pid()));
-            int rc = run(20, "schtasks", "/run", "/tn", TASK);
-            message = rc == 0 ? "starting battery guard..." : "could not start the battery guard task (schtasks exit " + rc + ")";
+            Proc.Result r = Proc.run(20, "schtasks", "/run", "/tn", TASK);
+            message = r.ok() ? "starting battery guard..." : "could not start the battery guard task: " + r.out().trim();
         } else if (!st.isEmpty()) {
             message = Json.str(st, "message", message);
         }
     }
 
+    /**
+     * `activedesk battery reset`: switch the range off and put the battery back to normal charging NOW,
+     * whether or not ActiveDesk is running. Windows: runs the guard task (no prompt); if that is missing
+     * or fails, one admin prompt runs the restore directly. Linux: writes back the saved thresholds.
+     */
+    public static int reset(Config config, java.util.function.Consumer<String> out) throws IOException, InterruptedException {
+        config.update("battery.enabled", "false");
+        if (Proc.mac()) { out.accept("macOS: ActiveDesk never changes charging here. Nothing to reset."); return 0; }
+        if (Proc.linux()) {
+            Sysfs sf = Sysfs.find();
+            Path orig = config.home().resolve("battery-original.properties");
+            if (sf == null || !Files.exists(orig)) { out.accept("Normal charging: ActiveDesk has no changed thresholds to undo."); return 0; }
+            BatteryService b = new BatteryService(config, new PowerService(config));
+            b.sysfs = sf;
+            b.restoreLinux();
+            if (Files.exists(orig)) {
+                out.accept("Could not write the battery thresholds (the one-time setup is missing). Run: sudo activedesk battery reset  - or restart the computer.");
+                return 1;
+            }
+            out.accept("Normal charging restored (original thresholds written back).");
+            return 0;
+        }
+        if (restoreViaTask(out)) return 0;
+        int rc = Proc.elevate(RESTORE_PS, 120);
+        out.accept(rc == 0 ? "Normal charging restored. If it still doesn't charge, unplug the charger and plug it back in (some laptops only apply the change then)."
+                : rc == 3 ? "This laptop has no charge limit ActiveDesk controls. Nothing to reset."
+                : rc == 2 ? "Cancelled at the admin prompt. Nothing was changed. (Restarting the laptop also resets the ASUS limit.)"
+                : "Could not restore (exit " + rc + "). Restarting the laptop also resets the ASUS limit.");
+        return rc == 3 ? 0 : rc;
+    }
+
+    /**
+     * Windows, no prompt: runs the installed guard task with the range off (which always restores normal
+     * charging) and waits for its confirmation. False when the task or its script is missing, or it did
+     * not confirm within ~20 s: the caller then restores with one admin prompt instead.
+     */
+    static boolean restoreViaTask(java.util.function.Consumer<String> out) throws InterruptedException {
+        String pf = System.getenv("ProgramFiles");
+        if (pf == null || !Files.exists(Path.of(pf, "ActiveDesk", "battery-guard.ps1"))
+                || !Proc.run(20, "schtasks", "/query", "/tn", TASK).ok()) {
+            out.accept("The battery task isn't (fully) installed, so Windows asks for admin permission once to restore normal charging.");
+            return false;
+        }
+        out.accept("Restoring normal charging...");
+        long t0 = System.currentTimeMillis();
+        Proc.Result r = Proc.run(20, "schtasks", "/run", "/tn", TASK);
+        if (r.ok()) {
+            for (int i = 0; i < 40; i++) {
+                Thread.sleep(500);
+                Map<String, Object> st;
+                try { st = Json.obj(Files.readString(statusFile(), StandardCharsets.UTF_8)); } catch (IOException | RuntimeException e) { continue; }
+                if (Json.num(st, "updated", 0) < t0 || Json.bool(st, "running", false)) continue;
+                if (!Json.bool(st, "supported", true)) { out.accept("This laptop has no charge limit ActiveDesk controls. Nothing to reset."); return true; }
+                if (Json.bool(st, "restored", false)) {
+                    out.accept("Normal charging restored. If it still doesn't charge, unplug the charger and plug it back in (some laptops only apply the change then).");
+                    return true;
+                }
+                break;
+            }
+        }
+        out.accept("The battery task didn't confirm, so Windows asks for admin permission once to restore normal charging.");
+        return false;
+    }
+
+    /**
+     * Elevated restore, same effect as the guard's: ASUS limit 100 %, Dell back to the saved setting.
+     * Sets $restoreRc: 0 restored, 1 failed, 3 nothing to control. Never exits, so it can be combined.
+     */
+    static final String RESTORE_BODY = """
+            $restoreRc = 1
+            try {
+              $ErrorActionPreference = 'Stop'
+              $adDir = Join-Path $env:ProgramData 'ActiveDesk'
+              $atk = Get-CimInstance -Namespace root/wmi -ClassName AsusAtkWmi_WMNB -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($atk) {
+                for ($i = 0; $i -lt 5; $i++) {
+                  try { Invoke-CimMethod -InputObject $atk -MethodName DEVS -Arguments @{ Device_ID = [uint32]0x00120057; Control_status = [uint32]100 } | Out-Null; break }
+                  catch { if ($i -eq 4) { throw }; Start-Sleep 2 }
+                }
+                $restoreRc = 0
+              } else {
+                $cctk = @("$env:ProgramFiles\\Dell\\Command Configure\\X86_64\\cctk.exe", "${env:ProgramFiles(x86)}\\Dell\\Command Configure\\X86_64\\cctk.exe") |
+                        Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+                if (-not $cctk) { $restoreRc = 3 }
+                else {
+                  $f = Join-Path $adDir 'dell-original.txt'
+                  $o = if (Test-Path -LiteralPath $f) { ([IO.File]::ReadAllText($f)).Trim() } else { 'Adaptive' }
+                  if ($o -notmatch '^(Standard|Express|Adaptive|PrimAcUse|Custom:\\d{1,3}-\\d{1,3})$') { $o = 'Adaptive' }
+                  & $cctk "--PrimaryBattChargeCfg=$o" | Out-Null
+                  if ($LASTEXITCODE -ne 0) { throw "cctk failed ($LASTEXITCODE)" }
+                  Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+                  $restoreRc = 0
+                }
+              }
+              if ($restoreRc -eq 0) {
+                New-Item -ItemType Directory -Force -Path $adDir | Out-Null
+                $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                [IO.File]::WriteAllText((Join-Path $adDir 'battery-status.json'), (@{ running = $false; supported = $true; restored = $true; restoredAt = $now; updated = $now; message = 'off - normal charging restored' } | ConvertTo-Json -Compress))
+              }
+            } catch { $restoreRc = 1 }
+            """;
+
+    /** One-shot elevated restore for `battery reset`. Exit 3 = nothing to control. */
+    static final String RESTORE_PS = RESTORE_BODY + "exit $restoreRc\n";
+
     // ------------------------------------------------------------------ Linux
 
     private void tickLinux() throws IOException {
-        percent = sysfs.capacity();
+        int percent = power.percent();
         if (!sysfs.writable()) {
-            message = "needs one-time setup: run 'activedesk battery install' on this computer (asks for sudo once)";
+            message = "needs the one-time setup (Set up button, or 'activedesk power install'); asks for your password once";
             return;
         }
         if (!enabled()) {
@@ -200,7 +345,7 @@ public final class BatteryService {
         saveOriginals();
         int lo = min(), hi = max();
         if (sysfs.start != null && sysfs.end != null) {
-            int curEnd = sysfs.readInt(sysfs.end, 100);
+            int curEnd = Proc.readInt(sysfs.end, 100);
             // the kernel rejects start >= end, so order the writes
             if (lo >= curEnd) { sysfs.write(sysfs.end, hi); sysfs.write(sysfs.start, lo); }
             else { sysfs.write(sysfs.start, lo); sysfs.write(sysfs.end, hi); }
@@ -208,6 +353,7 @@ public final class BatteryService {
             message = "firmware keeps the battery between " + lo + "% and " + hi + "%";
             return;
         }
+        if (percent < 0) { message = "battery level unknown"; return; }
         if (percent >= hi) holding = true;
         else if (percent <= lo) holding = false;
         else if (firstLinuxTick) holding = false;
@@ -220,8 +366,8 @@ public final class BatteryService {
     private void saveOriginals() throws IOException {
         if (Files.exists(originals)) return;
         Properties p = new Properties();
-        if (sysfs.start != null) p.setProperty("start", Integer.toString(sysfs.readInt(sysfs.start, 0)));
-        if (sysfs.end != null) p.setProperty("end", Integer.toString(sysfs.readInt(sysfs.end, 100)));
+        if (sysfs.start != null) p.setProperty("start", Integer.toString(Proc.readInt(sysfs.start, 0)));
+        if (sysfs.end != null) p.setProperty("end", Integer.toString(Proc.readInt(sysfs.end, 100)));
         if (sysfs.behaviour != null) p.setProperty("behaviour", sysfs.currentBehaviour());
         try (var w = Files.newBufferedWriter(originals, StandardCharsets.UTF_8)) { p.store(w, "battery thresholds before ActiveDesk changed them"); }
     }
@@ -237,7 +383,7 @@ public final class BatteryService {
             if (sysfs.writable()) {
                 int start = Integer.parseInt(p.getProperty("start", "0")), end = Integer.parseInt(p.getProperty("end", "100"));
                 // widen first so every intermediate state is valid
-                if (sysfs.end != null && p.containsKey("end")) sysfs.write(sysfs.end, Math.max(end, sysfs.readInt(sysfs.end, 100)));
+                if (sysfs.end != null && p.containsKey("end")) sysfs.write(sysfs.end, Math.max(end, Proc.readInt(sysfs.end, 100)));
                 if (sysfs.start != null && p.containsKey("start")) sysfs.write(sysfs.start, start);
                 if (sysfs.end != null && p.containsKey("end")) sysfs.write(sysfs.end, end);
                 String b = p.getProperty("behaviour", "");
@@ -259,7 +405,7 @@ public final class BatteryService {
             this.start = first(dir, "charge_control_start_threshold", "charge_start_threshold");
             this.end = first(dir, "charge_control_end_threshold", "charge_stop_threshold");
             Path b = dir.resolve("charge_behaviour");
-            this.behaviour = Files.exists(b) && read(b).contains("inhibit-charge") ? b : null;
+            this.behaviour = Files.exists(b) && Proc.read(b).contains("inhibit-charge") ? b : null;
         }
 
         static Sysfs find() {
@@ -268,8 +414,8 @@ public final class BatteryService {
             try (DirectoryStream<Path> ds = Files.newDirectoryStream(root)) {
                 for (Path d : ds) {
                     // the system battery: type Battery and not a peripheral (mouse, pen: scope=Device)
-                    if (!"Battery".equals(read(d.resolve("type")).trim())) continue;
-                    if ("Device".equals(read(d.resolve("scope")).trim())) continue;
+                    if (!"Battery".equals(Proc.read(d.resolve("type")))) continue;
+                    if ("Device".equals(Proc.read(d.resolve("scope")))) continue;
                     Sysfs s = new Sysfs(d);
                     if (s.start != null || s.end != null || s.behaviour != null) return s;
                 }
@@ -278,25 +424,21 @@ public final class BatteryService {
         }
 
         boolean writable() {
-            return (start == null || Files.isWritable(start)) && (end == null || Files.isWritable(end))
-                    && (behaviour == null || start != null || end != null || Files.isWritable(behaviour));
+            if (start != null || end != null) {
+                return (start == null || Files.isWritable(start)) && (end == null || Files.isWritable(end));
+            }
+            return behaviour != null && Files.isWritable(behaviour);
         }
-
-        int capacity() { return readInt(dir.resolve("capacity"), -1); }
 
         String currentBehaviour() {
-            java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\[([a-z-]+)]").matcher(read(behaviour));
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\[([a-z-]+)]").matcher(Proc.read(behaviour));
             return m.find() ? m.group(1) : "auto";
-        }
-
-        int readInt(Path f, int def) {
-            try { return Integer.parseInt(read(f).trim()); } catch (NumberFormatException e) { return def; }
         }
 
         void write(Path f, int v) throws IOException { writeRaw(f, Integer.toString(Math.max(0, Math.min(100, v)))); }
 
         void writeRaw(Path f, String v) throws IOException {
-            if (read(f).trim().equals(v)) return;
+            if (Proc.read(f).equals(v)) return;
             Files.writeString(f, v);
         }
 
@@ -304,184 +446,29 @@ public final class BatteryService {
             for (String n : names) if (Files.exists(dir.resolve(n))) return dir.resolve(n);
             return null;
         }
-
-        private static String read(Path f) {
-            try { return Files.readString(f); } catch (IOException e) { return ""; }
-        }
     }
 
     // ------------------------------------------------------------------ state for UI / CLI
 
     public Map<String, Object> state() {
         Map<String, Object> m = new LinkedHashMap<>();
-        String backend;
-        boolean supported;
-        if (mac()) { supported = false; backend = ""; }
-        else if (windows()) { supported = !windowsVendor.isEmpty(); backend = windowsVendor.isEmpty() ? "" : windowsVendor + " (Windows)"; }
-        else { supported = sysfs != null; backend = sysfs == null ? "" : "linux sysfs (" + sysfs.dir.getFileName() + ")"; }
-        m.put("hasBattery", hasBattery);
-        m.put("supported", supported && hasBattery);
+        boolean has = power.hasBattery();
+        String backend = !supported() ? "" : Proc.windows() ? windowsVendor + " (Windows)" : "linux sysfs (" + sysfs.dir.getFileName() + ")";
+        m.put("hasBattery", has);
+        m.put("supported", has && supported());
+        m.put("needsSetup", has && needsSetup());
         m.put("backend", backend);
         m.put("enabled", enabled());
         m.put("min", min());
         m.put("max", max());
-        m.put("percent", percent);
+        m.put("percent", power.percent());
         m.put("holding", holding);
-        m.put("message", mac() ? "macOS has no supported way for apps to pause charging (needs a root SMC helper). Use System Settings > Battery > Optimized Battery Charging."
-                : !detected ? "detecting..." : !hasBattery ? "no laptop battery on this device" : message);
+        m.put("message", !power.refreshed() ? "detecting..."
+                : !has ? "no battery on this device"
+                : Proc.mac() ? "macOS has no supported way for apps to pause charging (needs a root SMC helper). Use System Settings > Battery > Optimized Battery Charging."
+                : !supported() && Proc.windows() ? "this laptop has no charge-limit interface ActiveDesk can drive (Windows: ASUS, or Dell with Dell Command | Configure). Use the vendor app or BIOS battery setting."
+                : !supported() ? "this battery's kernel driver offers no charge control"
+                : message);
         return m;
-    }
-
-    // ------------------------------------------------------------------ one-time privileged setup (CLI)
-
-    /** `activedesk battery install`: one-time privileged setup for this computer. Returns a process exit code. */
-    public static int install(Config config) throws IOException, InterruptedException {
-        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        if (os.contains("mac")) {
-            System.out.println("macOS: not supported (pausing charging needs a root helper writing undocumented SMC keys).");
-            return 1;
-        }
-        if (os.contains("win")) return installWindows(config);
-        return installLinux();
-    }
-
-    public static int uninstall(Config config) throws IOException, InterruptedException {
-        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        config.update("battery.enabled", "false");
-        if (os.contains("win")) {
-            System.out.println("Switching the range off and waiting for the guard to restore normal charging...");
-            Path status = Path.of(System.getenv().getOrDefault("ProgramData", "C:\\ProgramData"), "ActiveDesk", "battery-status.json");
-            for (int i = 0; i < 45; i++) {
-                try {
-                    if (!Json.bool(Json.obj(Files.readString(status)), "running", false)) break;
-                } catch (IOException | RuntimeException e) { break; }
-                Thread.sleep(1000);
-            }
-            String script = "$ErrorActionPreference='Stop'; try {"
-                    + " Unregister-ScheduledTask -TaskName 'Battery' -TaskPath '\\ActiveDesk\\' -Confirm:$false -ErrorAction SilentlyContinue;"
-                    + " Remove-Item -LiteralPath (Join-Path $env:ProgramFiles 'ActiveDesk\\battery-guard.ps1') -Force -ErrorAction SilentlyContinue;"
-                    + " exit 0 } catch { exit 1 }";
-            int rc = elevate(script);
-            System.out.println(rc == 0 ? "Removed the battery guard." : "Uninstall failed or was cancelled (exit " + rc + ").");
-            return rc;
-        }
-        if (!os.contains("mac")) {
-            System.out.println("Range switched off; ActiveDesk restores the original thresholds on its next tick.");
-            System.out.println("To also remove write access:  sudo rm " + UDEV_RULE + " && sudo udevadm control --reload");
-        }
-        return 0;
-    }
-
-    private static int installWindows(Config config) throws IOException, InterruptedException {
-        Path tmp = Files.createTempFile("activedesk-battery-guard", ".ps1");
-        try {
-            try (InputStream in = BatteryService.class.getResourceAsStream("/power/battery-guard.ps1")) {
-                if (in == null) throw new IOException("guard script missing from the jar");
-                Files.write(tmp, in.readAllBytes());
-            }
-            String user = System.getenv().getOrDefault("USERDOMAIN", ".") + "\\" + System.getenv().getOrDefault("USERNAME", "");
-            String home = config.home().toAbsolutePath().toString();
-            String script = String.join("\n",
-                    "$ErrorActionPreference = 'Stop'",
-                    "try {",
-                    "  $dir = Join-Path $env:ProgramFiles 'ActiveDesk'",   // admin-only writable: the elevated script can't be swapped by user-level code
-                    "  New-Item -ItemType Directory -Force -Path $dir | Out-Null",
-                    "  $dest = Join-Path $dir 'battery-guard.ps1'",
-                    "  Copy-Item -LiteralPath " + q(tmp.toString()) + " -Destination $dest -Force",
-                    "  $arg = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"' + $dest + '\" -UserHome \"' + " + q(home) + " + '\"'",
-                    "  $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg",
-                    "  $p = New-ScheduledTaskPrincipal -UserId " + q(user) + " -LogonType Interactive -RunLevel Highest",
-                    "  $s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew",
-                    "  Register-ScheduledTask -TaskName 'Battery' -TaskPath '\\ActiveDesk\\' -Action $a -Principal $p -Settings $s -Force | Out-Null",
-                    "  exit 0",
-                    "} catch { exit 1 }");
-            System.out.println("Windows will ask for admin permission once to install the battery guard...");
-            int rc = elevate(script);
-            if (rc != 0) {
-                System.out.println("Install failed or was cancelled (exit " + rc + ").");
-                return rc;
-            }
-            if (run(20, "schtasks", "/query", "/tn", TASK) != 0) {
-                System.out.println("The task was not registered.");
-                return 1;
-            }
-            System.out.println("Installed. Turn the range on in the web UI (Devices tab) or with: activedesk battery set 40 80");
-            return 0;
-        } finally {
-            Files.deleteIfExists(tmp);
-        }
-    }
-
-    static final String UDEV_RULE = "/etc/udev/rules.d/90-activedesk-battery.rules";
-
-    private static int installLinux() throws IOException, InterruptedException {
-        Sysfs s = Sysfs.find();
-        if (s == null) {
-            System.out.println("No laptop battery with charge-control support found in /sys/class/power_supply (your kernel driver may not offer it).");
-            return 1;
-        }
-        String group = output(10, "id", "-gn").trim();
-        if (!group.matches("[a-z_][a-z0-9_-]{0,31}")) {
-            System.out.println("Unexpected group name '" + group + "'.");
-            return 1;
-        }
-        String files = "/sys%p/charge_control_start_threshold /sys%p/charge_control_end_threshold /sys%p/charge_start_threshold /sys%p/charge_stop_threshold /sys%p/charge_behaviour";
-        String rule = "SUBSYSTEM==\"power_supply\", ACTION!=\"remove\", ATTR{type}==\"Battery\", RUN+=\"/bin/sh -c 'chgrp " + group + " " + files
-                + " 2>/dev/null; chmod g+w " + files + " 2>/dev/null; true'\"\n";
-        Path tmp = Files.createTempFile("activedesk", ".rules");
-        Files.writeString(tmp, "# ActiveDesk: let group '" + group + "' change battery charge thresholds (nothing else)\n" + rule);
-        System.out.println("Installing " + UDEV_RULE + " (lets group '" + group + "' write only the battery charge-control files). sudo may ask for your password.");
-        int rc = new ProcessBuilder("sudo", "sh", "-c",
-                "install -m 0644 \"$1\" " + UDEV_RULE + " && udevadm control --reload && udevadm trigger --subsystem-match=power_supply --action=change",
-                "sh", tmp.toString()).inheritIO().start().waitFor();
-        Files.deleteIfExists(tmp);
-        System.out.println(rc == 0 ? "Installed. Turn the range on in the web UI (Devices tab) or with: activedesk battery set 40 80" : "Install failed (exit " + rc + ").");
-        return rc;
-    }
-
-    // ------------------------------------------------------------------ process helpers
-
-    /** Single-quoted PowerShell literal. */
-    private static String q(String s) { return "'" + s.replace("'", "''") + "'"; }
-
-    /** Run a script elevated (UAC prompt) and wait. EncodedCommand avoids every quoting problem. */
-    private static int elevate(String script) throws IOException, InterruptedException {
-        String b64 = Base64.getEncoder().encodeToString(script.getBytes(StandardCharsets.UTF_16LE));
-        String outer = "try { $p = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden "
-                + "-ArgumentList '-NoProfile -ExecutionPolicy Bypass -EncodedCommand " + b64 + "'; exit $p.ExitCode } catch { exit 2 }";
-        String outerB64 = Base64.getEncoder().encodeToString(outer.getBytes(StandardCharsets.UTF_16LE));
-        return new ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", outerB64).inheritIO().start().waitFor();
-    }
-
-    private static String powershell(String cmd, int timeoutSec) {
-        String b64 = Base64.getEncoder().encodeToString(cmd.getBytes(StandardCharsets.UTF_16LE));
-        return output(timeoutSec, "powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", b64);
-    }
-
-    private static String output(int timeoutSec, String... cmd) {
-        try {
-            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-            byte[] out = p.getInputStream().readAllBytes();
-            if (!p.waitFor(timeoutSec, TimeUnit.SECONDS)) p.destroyForcibly();
-            return new String(out, StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            return "";
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return "";
-        }
-    }
-
-    private static int run(int timeoutSec, String... cmd) {
-        try {
-            Process p = new ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
-            if (!p.waitFor(timeoutSec, TimeUnit.SECONDS)) { p.destroyForcibly(); return -1; }
-            return p.exitValue();
-        } catch (IOException e) {
-            return -1;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return -1;
-        }
     }
 }
