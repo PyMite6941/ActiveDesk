@@ -33,9 +33,18 @@ public final class ScreenService {
     private final String unavailableReason;
     private final boolean mac = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("mac");
 
-    private volatile boolean pasteMode;
+    /**
+     * Gaps between synthetic key events. With none, apps that read modifier state asynchronously
+     * (Windows 11 Notepad, Electron/WinUI apps, browsers under load) see the key after Shift/Ctrl was
+     * already released, so "A" arrives as "a", "!" as "1" and ctrl+v as a plain "v".
+     */
+    private static final int MOD_HOLD_MS = 35, KEY_GAP_MS = 10;
 
-    /** typeMode "keys" (default: real key presses, US layout, falls back to paste) or "paste". */
+    private volatile boolean pasteMode;
+    /** Windows: types text as Unicode characters (no Shift races, any layout). Null elsewhere. */
+    private final WinTyper winTyper = System.getProperty("os.name", "").startsWith("Windows") ? new WinTyper() : null;
+
+    /** typeMode "keys" (default: Unicode input on Windows, else real key presses, US layout, falls back to paste) or "paste". */
     public void setTypeMode(String mode) { pasteMode = "paste".equalsIgnoreCase(mode); }
 
     public ScreenService(boolean enabled) {
@@ -68,7 +77,15 @@ public final class ScreenService {
         return all;
     }
 
-    /** Keep-awake fallback: move the pointer 1 px and back. Resets the OS idle timer without clicking or typing. */
+    /** Keep-awake "someone is here": pointer 1 px and back + a Shift tap. Never clicks, never types a character. */
+    public synchronized void nudgeInput() {
+        if (robot == null) return;
+        robot.keyPress(java.awt.event.KeyEvent.VK_SHIFT);
+        robot.keyRelease(java.awt.event.KeyEvent.VK_SHIFT);
+        nudgePointer();
+    }
+
+    /** Move the pointer 1 px and back. */
     public synchronized void nudgePointer() {
         if (robot == null) return;
         java.awt.PointerInfo pi = java.awt.MouseInfo.getPointerInfo();
@@ -82,9 +99,18 @@ public final class ScreenService {
 
     /** JPEG of the whole desktop, scaled down to maxWidth. quality 0.1..0.95. */
     public synchronized byte[] captureJpeg(int maxWidth, float quality) throws IOException {
+        return captureJpeg(maxWidth, quality, null);
+    }
+
+    /**
+     * Same, with {@code hide} (screen coordinates, may be null) painted over: the viewer's own browser
+     * window when it runs on this computer, so the picture doesn't contain itself recursively.
+     */
+    public synchronized byte[] captureJpeg(int maxWidth, float quality, Rectangle hide) throws IOException {
         if (robot == null) throw new IOException(unavailableReason);
         Rectangle b = bounds();
         BufferedImage shot = robot.createScreenCapture(b);
+        if (hide != null && hide.intersects(b)) maskWindow(shot, b, hide);
         int w = shot.getWidth(), h = shot.getHeight();
         int tw = Math.max(320, Math.min(maxWidth, w));
         int th = (int) Math.round(h * (tw / (double) w));
@@ -106,6 +132,24 @@ public final class ScreenService {
             writer.dispose();
         }
         return bos.toByteArray();
+    }
+
+    private static void maskWindow(BufferedImage shot, Rectangle b, Rectangle hide) {
+        // the capture may be in physical pixels (HiDPI) while coordinates are logical: scale between them
+        double sx = shot.getWidth() / (double) b.width, sy = shot.getHeight() / (double) b.height;
+        Rectangle r = hide.intersection(b);
+        int x = (int) Math.round((r.x - b.x) * sx), y = (int) Math.round((r.y - b.y) * sy);
+        int w = (int) Math.round(r.width * sx), h = (int) Math.round(r.height * sy);
+        var g = shot.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+        g.setColor(new java.awt.Color(0x1e, 0x22, 0x2b));
+        g.fillRect(x, y, w, h);
+        g.setColor(new java.awt.Color(0x8b, 0x93, 0xa7));
+        g.setFont(new java.awt.Font(java.awt.Font.SANS_SERIF, java.awt.Font.PLAIN, Math.max(14, Math.min(w, h) / 18)));
+        String t = "ActiveDesk (this window)";
+        var fm = g.getFontMetrics();
+        g.drawString(t, x + Math.max(8, (w - fm.stringWidth(t)) / 2), y + h / 2);
+        g.dispose();
     }
 
     /**
@@ -144,7 +188,8 @@ public final class ScreenService {
             case "key" -> key(String.valueOf(e.getOrDefault("key", "")));
             case "type" -> {
                 String t = String.valueOf(e.getOrDefault("text", ""));
-                if (pasteMode) type(t); else typeKeys(t);
+                if (pasteMode) type(t);
+                else if (winTyper == null || t.length() > 2000 || !winTyper.type(t)) typeKeys(t);
             }
             case "wakeDisplay" -> {
                 // nudge: tiny mouse move + a harmless key, wakes a dimmed screen / screensaver
@@ -167,9 +212,9 @@ public final class ScreenService {
         List<Integer> codes = new ArrayList<>();
         for (String part : chord.toLowerCase(Locale.ROOT).split("\\+")) codes.add(code(part.trim()));
         try {
-            for (int c : codes) robot.keyPress(c);
+            for (int c : codes) { robot.keyPress(c); if (codes.size() > 1) robot.delay(MOD_HOLD_MS); }
         } finally {
-            for (int i = codes.size() - 1; i >= 0; i--) robot.keyRelease(codes.get(i));
+            for (int i = codes.size() - 1; i >= 0; i--) { robot.keyRelease(codes.get(i)); if (codes.size() > 1) robot.delay(MOD_HOLD_MS); }
         }
     }
 
@@ -228,15 +273,27 @@ public final class ScreenService {
             else if (ch == '\t') code = KeyEvent.VK_TAB;
             else if (SHIFTED.indexOf(ch) >= 0) { code = punct(UNSHIFTED.charAt(SHIFTED.indexOf(ch))); shift = true; }
             else if (UNSHIFTED.indexOf(ch) >= 0) code = punct(ch);
-            else { type(String.valueOf(ch)); continue; }
-            if (shift) robot.keyPress(KeyEvent.VK_SHIFT);
+            else { // no US key: paste this whole run of such characters in one go
+                int j = i + 1;
+                while (j < text.length() && !usKey(text.charAt(j))) j++;
+                type(text.substring(i, j));
+                i = j - 1;
+                continue;
+            }
+            if (shift) { robot.keyPress(KeyEvent.VK_SHIFT); robot.delay(MOD_HOLD_MS); }
             try {
                 robot.keyPress(code);
                 robot.keyRelease(code);
             } finally {
-                if (shift) robot.keyRelease(KeyEvent.VK_SHIFT);
+                if (shift) { robot.delay(MOD_HOLD_MS); robot.keyRelease(KeyEvent.VK_SHIFT); }
             }
+            robot.delay(KEY_GAP_MS);
         }
+    }
+
+    private static boolean usKey(char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == ' '
+                || ch == '\n' || ch == '\t' || SHIFTED.indexOf(ch) >= 0 || UNSHIFTED.indexOf(ch) >= 0;
     }
 
     private static int punct(char c) {
@@ -266,5 +323,6 @@ public final class ScreenService {
         Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
         robot.delay(30);
         key(mac ? "meta+v" : "ctrl+v");
+        robot.delay(60); // apps read the clipboard asynchronously: don't let the next paste replace it first
     }
 }

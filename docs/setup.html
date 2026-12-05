@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Setup — ActiveDesk</title>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<header>
+  <nav class="wrap">
+    <a class="brand" href="index.html">ActiveDesk</a>
+    <div class="nav-links">
+      <a href="index.html">Features</a>
+      <a href="index.html#quickstart">Quick start</a>
+      <a href="setup.html" aria-current="page">Setup</a>
+      <a href="guide.html">Guide</a>
+      <a href="faq.html">FAQ</a>
+      <a href="https://github.com/PyMite6941/ActiveDesk">GitHub</a>
+    </div>
+  </nav>
+</header>
+<main class="wrap docs-main">
+  <div class="page-crumb"><a href="index.html">ActiveDesk</a> &#8259; Setup</div>
+  <h1>Install, set up, run, and uninstall</h1>
+  <p class="section-lead">Install ActiveDesk on every device you want to reach, all signed into the same Tailscale account.</p>
+
+  <section>
+    <h2>1. Install</h2>
+    <p>Choose one way to install. Each installs the <code>activedesk</code> command and starts the setup wizard.</p>
+
+    <div class="code-card">
+      <div class="code-top">One-line install (Linux / Raspberry Pi / macOS)</div>
+      <pre><span class="prompt">$</span> curl -fsSL https://pymite6941.github.io/ActiveDesk/install.sh | sh</pre>
+    </div>
+    <div class="code-card" style="margin-top: 14px;">
+      <div class="code-top">One-line install (Windows PowerShell)</div>
+      <pre><span class="prompt">&gt;</span> irm https://pymite6941.github.io/ActiveDesk/install.ps1 | iex</pre>
+    </div>
+
+    <p>What the installer does:</p>
+    <ol>
+      <li>Checks for Java and Tailscale. Offers to install them if missing. On Linux it installs Java with your package manager: apt (Debian, Ubuntu, Raspberry Pi OS, Mint), dnf (Fedora, RHEL, Rocky, Alma, Amazon Linux 2023), yum, pacman (Arch, Manjaro), zypper (openSUSE), apk (Alpine) or xbps (Void). Every one of these is tested on each change.</li>
+      <li>Downloads <code>activedesk.jar</code> from the latest release.</li>
+      <li>Checks its SHA-256 against <code>SHA256SUMS.txt</code>. It stops if they don&#8217;t match.</li>
+      <li>Adds the <code>activedesk</code> command and starts the setup wizard.</li>
+    </ol>
+    <p>Optional settings (set them before running the installer):</p>
+    <ul>
+      <li><code>ACTIVEDESK_VERSION</code>: install a specific release, e.g. <code>v1.0.2</code>.</li>
+      <li><code>ACTIVEDESK_JAR</code>: use a jar you already have instead of downloading.</li>
+      <li><code>ACTIVEDESK_YES=1</code>: accept every default, no questions.</li>
+    </ul>
+
+    <p>Or install manually — the release bundles already include Java, so nothing else is needed except Tailscale:</p>
+    <ul>
+      <li><b>Windows:</b> download <code>ActiveDesk-windows-x64.zip</code> from <a href="https://github.com/PyMite6941/ActiveDesk/releases/tag/v1.0.0">Releases v1.0.0</a>, extract it, run <code>activedesk.exe</code>.</li>
+      <li><b>macOS:</b> download <code>ActiveDesk-macos-arm64.tar.gz</code>, extract it, run <code>./activedesk</code>.</li>
+      <li><b>Linux:</b> download <code>ActiveDesk-linux-x64.tar.gz</code>, extract it, run <code>./activedesk</code>.</li>
+      <li><b>Raspberry Pi (64-bit Pi OS):</b> download <code>ActiveDesk-linux-arm64.tar.gz</code>, extract it, run <code>./activedesk</code> (use X11, not Wayland).</li>
+      <li><b>Any OS with Java 17+:</b> download the portable <code>activedesk.jar</code> and run <code>java -jar activedesk.jar</code>.</li>
+    </ul>
+
+    <div class="tip"><b>Tailscale is required first.</b> Install Tailscale on every device and sign in to the same account before installing ActiveDesk. Each device then gets a <code>100.x.y.z</code> address that ActiveDesk uses to reach it — nothing is exposed to your LAN or the internet.</div>
+  </section>
+
+  <section>
+    <h2>2. Set up (first run)</h2>
+    <p>The first time you run ActiveDesk it prints an <b>8-digit web PIN</b>. You enter this PIN on your phone or another computer to unlock the web app.</p>
+    <pre><span class="prompt">$</span> activedesk</pre>
+    <p>Then run the guided setup wizard (takes about a minute, press Enter to accept defaults):</p>
+    <pre><span class="prompt">$</span> activedesk setup</pre>
+    <p>The wizard walks you through:</p>
+    <ol>
+      <li><b>Tailscale</b> — confirms it is running and signed into the same account as your other devices.</li>
+      <li><b>Screen</b> — detects whether this device has a screen; on headless devices it offers to enable Tailscale SSH.</li>
+      <li><b>Device name</b> — the name shown on your other devices.</li>
+      <li><b>Web PIN</b> — write it down; you enter it on your phone to unlock the app.</li>
+      <li><b>Keep screen on</b> — <i>session</i> (while controlled), <i>always</i> (kiosk), or <i>off</i>.</li>
+      <li><b>Power + battery</b> — optional one-time admin setup for battery charge limits and power modes.</li>
+      <li><b>Start automatically</b> — sets up autostart so ActiveDesk runs when the device starts.</li>
+    </ol>
+    <p>Run <code>activedesk setup --yes</code> to accept every default without asking (useful for scripting).</p>
+    <p>After setup, the wizard tells you the address to open on your phone, e.g. <code>http://100.x.y.z:47801/</code>.</p>
+  </section>
+
+  <section>
+    <h2>3. Run</h2>
+    <p>Open the app:</p>
+    <pre><span class="prompt">$</span> activedesk</pre>
+    <ol>
+      <li>It starts ActiveDesk if it isn&#8217;t running yet.</li>
+      <li>It opens the app in your browser at <code>http://127.0.0.1:47801/</code>.</li>
+      <li>Enter your PIN.</li>
+    </ol>
+    <p>Already running? It just opens the browser. On a device with no screen (like a headless Pi), it prints the address instead.</p>
+    <p>To start ActiveDesk without opening a browser (for servers and scripts):</p>
+    <pre><span class="prompt">$</span> activedesk run</pre>
+    <p>From your phone or another computer, open <code>http://&lt;tailscale-ip&gt;:47801/</code> over Tailscale and enter the PIN.</p>
+    <p>To start automatically at login, run <code>activedesk install-service</code> (Startup entry on Windows, LaunchAgent on macOS, XDG autostart on Linux).</p>
+  </section>
+
+  <section>
+    <h2>4. Update</h2>
+    <div class="code-card" style="margin-top: 14px;">
+      <div class="code-top">Any computer</div>
+      <pre><span class="prompt">$</span> activedesk update</pre>
+    </div>
+    <p>Installs the latest release (checksum-verified and test-run first) and restarts ActiveDesk if it was running. <code>activedesk update --check</code> only says whether a newer release exists. On Windows the swap finishes a few seconds after the command exits; the result is in <code>~/.activedesk/update.log</code>. Running the one-line installer again also updates.</p>
+  </section>
+
+  <section>
+    <h2>5. Uninstall</h2>
+    <p>One command removes everything ActiveDesk put on the computer:</p>
+    <div class="code-card" style="margin-top: 14px;">
+      <div class="code-top">Any computer</div>
+      <pre><span class="prompt">$</span> activedesk uninstall</pre>
+    </div>
+    <ul>
+      <li>It stops ActiveDesk and <b>puts the battery back to normal charging first</b>.</li>
+      <li>It removes the battery/power setup (one admin prompt, only if it was installed), the autostart entry, the Start-menu entry, the PATH entry, the <code>activedesk</code> command and the program folder.</li>
+      <li><code>--yes</code> skips the question. <code>--purge</code> also deletes your data folder <code>~/.activedesk</code> (config, PIN, chat history, logs). Received files are never touched.</li>
+    </ul>
+    <p>If the program folder is already gone, the uninstall script fetches the release, checks it and runs the same uninstaller:</p>
+    <div class="code-card" style="margin-top: 14px;">
+      <div class="code-top">Linux / Pi / macOS</div>
+      <pre><span class="prompt">$</span> curl -fsSL https://pymite6941.github.io/ActiveDesk/uninstall.sh | sh</pre>
+    </div>
+    <div class="code-card" style="margin-top: 14px;">
+      <div class="code-top">Windows PowerShell</div>
+      <pre><span class="prompt">&gt;</span> irm https://pymite6941.github.io/ActiveDesk/uninstall.ps1 | iex</pre>
+    </div>
+    <div class="warning">Uninstalling ActiveDesk does not remove Tailscale or Java — those are separate installations.</div>
+  </section>
+
+  <section>
+    <h2>CLI commands</h2>
+    <table>
+      <thead><tr><th>Command</th><th>What it does</th></tr></thead>
+      <tbody>
+        <tr><td><code>activedesk</code></td><td>Start ActiveDesk if needed and open the app in your browser.</td></tr>
+        <tr><td><code>activedesk run</code></td><td>Start ActiveDesk only, no browser (used by autostart).</td></tr>
+        <tr><td><code>activedesk setup</code></td><td>Guided first-time setup wizard (PIN, Tailscale check, autostart, power).</td></tr>
+        <tr><td><code>activedesk setup --yes</code></td><td>Accept all setup defaults without asking.</td></tr>
+        <tr><td><code>activedesk install-service</code></td><td>Start ActiveDesk automatically at login/boot.</td></tr>
+        <tr><td><code>activedesk chat [room]</code></td><td>Terminal chat (or <code>nc &lt;device&gt; 47800</code>).</td></tr>
+        <tr><td><code>activedesk send &lt;device&gt; &lt;file&gt;</code></td><td>Send a file to another device.</td></tr>
+        <tr><td><code>activedesk who</code> / <code>activedesk tasks</code></td><td>Connected devices / scheduled tasks.</td></tr>
+        <tr><td><code>activedesk run-task &lt;id&gt;</code></td><td>Run a scheduled task (and its dependencies) now.</td></tr>
+        <tr><td><code>activedesk lock</code></td><td>End every web / remote-control session immediately.</td></tr>
+        <tr><td><code>activedesk awake [off|session|always]</code></td><td>Keep the screen on (session = while controlled, always = kiosk).</td></tr>
+        <tr><td><code>activedesk pin</code></td><td>Set a new web PIN.</td></tr>
+        <tr><td><code>activedesk status</code></td><td>Tailscale + config summary.</td></tr>
+        <tr><td><code>activedesk selftest</code></td><td>Run the built-in end-to-end test (what CI runs).</td></tr>
+        <tr><td><code>activedesk update [--check]</code></td><td>Install the latest release (checksum-verified) and restart ActiveDesk.</td></tr>
+        <tr><td><code>activedesk uninstall [--yes] [--purge]</code></td><td>Remove ActiveDesk from this computer, normal charging restored first (<code>--purge</code>: also your data).</td></tr>
+        <tr><td><code>activedesk power install</code></td><td>One-time admin/root setup for power mode, brightness, charge limits.</td></tr>
+        <tr><td><code>activedesk power uninstall</code></td><td>Remove the power/battery privileged setup.</td></tr>
+        <tr><td><code>activedesk power status</code></td><td>Show current power mode, brightness, battery state.</td></tr>
+        <tr><td><code>activedesk power mode &lt;id&gt;</code></td><td>Set power mode (e.g. Balanced, Powersave).</td></tr>
+        <tr><td><code>activedesk power brightness &lt;1-100&gt;</code></td><td>Set screen brightness.</td></tr>
+        <tr><td><code>activedesk power saver off|&lt;below%&gt; [dim%]</code></td><td>Auto power saver when on battery below a percent.</td></tr>
+        <tr><td><code>activedesk battery &lt;min&gt; &lt;max&gt;</code></td><td>Only charge between min% and max% (e.g. 40 80).</td></tr>
+        <tr><td><code>activedesk battery on|off|status|uninstall</code></td><td>Turn charge limiting on/off, show status, or uninstall.</td></tr>
+        <tr><td><code>activedesk battery reset</code></td><td>Normal charging right now, even if ActiveDesk is stopped or its setup is broken.</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Phone setup (iPhone, iPad, Android)</h2>
+    <ol>
+      <li>Install Tailscale on the phone and sign in to the same account as your computers.</li>
+      <li>Open Safari (iPhone/iPad) or Chrome (Android) and go to <code>http://&lt;device&gt;:47801</code> over Tailscale.</li>
+      <li>Enter the 8-digit PIN shown when ActiveDesk started on the computer.</li>
+      <li>Tap the share/menu button &#8599; then &#8220;Add to Home Screen.&#8221; It now appears as a real app icon.</li>
+    </ol>
+    <div class="tip">Keep Tailscale running in the background on your phone so you can reach your computers from anywhere — mobile data or Wi-Fi.</div>
+  </section>
+
+  <div class="warning"><b>Raspberry Pi:</b> use the X11 desktop session, not Wayland (<code>sudo raspi-config</code> &#8594; Advanced &#8594; Wayland &#8594; X11). Screen capture does not work under Wayland.</div>
+</main>
+<footer>
+  <div class="wrap">
+    <div>ActiveDesk &#8212; private remote control over Tailscale</div>
+    <div><a href="https://github.com/PyMite6941/ActiveDesk">GitHub</a> &#8226; <a href="index.html">Features</a> &#8226; <a href="guide.html">Guide</a></div>
+  </div>
+</footer>
+</body>
+</html>

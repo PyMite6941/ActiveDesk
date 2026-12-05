@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+# Portable launcher for Linux / macOS / Raspberry Pi. Optional JDBC drivers go in lib/.
+DIR="$(cd "$(dirname "$0")" && pwd)"
+JAR="$DIR/activedesk.jar"; [ -f "$JAR" ] || JAR="$DIR/dist/activedesk.jar"
+exec java -cp "$JAR:$DIR/lib/*" dev.activedesk.ActiveDesk "$@"
