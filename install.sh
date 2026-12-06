@@ -64,8 +64,9 @@ else
     elif have apt-get; then   # Debian, Ubuntu, Raspberry Pi OS, Mint, Pop!_OS
       sudo_ apt-get update -qq
       sudo_ apt-get install -y openjdk-17-jre || sudo_ apt-get install -y openjdk-21-jre || sudo_ apt-get install -y default-jre
-    elif have dnf; then       # Fedora, RHEL 8+, Rocky, Alma, CentOS Stream
-      sudo_ dnf install -y java-21-openjdk || sudo_ dnf install -y java-17-openjdk || sudo_ dnf install -y java-latest-openjdk
+    elif have dnf; then       # Fedora, RHEL 8+, Rocky, Alma, CentOS Stream, Amazon Linux 2023
+      sudo_ dnf install -y java-21-openjdk || sudo_ dnf install -y java-17-openjdk || sudo_ dnf install -y java-latest-openjdk \
+        || sudo_ dnf install -y java-21-amazon-corretto-headless || sudo_ dnf install -y java-17-amazon-corretto-headless
     elif have yum; then       # older RHEL / CentOS / Amazon Linux 2
       sudo_ yum install -y java-17-openjdk || sudo_ yum install -y java-17-amazon-corretto
     elif have pacman; then    # Arch, Manjaro, EndeavourOS
@@ -133,6 +134,13 @@ case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) say "Add it to your PATH (then open a new terminal):  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.profile" ;;
 esac
+
+# Updating: a copy that is already running keeps the old version until it restarts.
+if have systemctl && systemctl --user is-active --quiet activedesk 2>/dev/null; then
+  systemctl --user restart activedesk && say "Restarted the ActiveDesk service with the new version."
+elif have pgrep && pgrep -f "$APP_DIR/activedesk.jar" >/dev/null 2>&1; then
+  say "ActiveDesk is still running the old version. Restart it (or log out and in) to use the new one."
+fi
 
 # 5. Setup wizard ----------------------------------------------------------------------------------
 step 5/5 "Setup wizard"
